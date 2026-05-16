@@ -434,7 +434,9 @@ class AirzoneSchedulesCard extends HTMLElement {
       const days = sc.days || [];
       const time = (sc.hour != null) ? fmtTime(sc.hour, sc.minutes || 0) : '—';
       const spC = this._getSetpointC(s);
-      const temp = spC != null ? this._displayTemp(spC) : '—';
+      const tags = this._tags[s._id] || {};
+      const spCoolC = (sc.mode === 1 && tags.setpoint_cool != null) ? tags.setpoint_cool : null;
+      const temp = (spC != null && spCoolC != null) ? this._displayTemp(spC) + ' / ' + this._displayTemp(spCoolC) : (spC != null ? this._displayTemp(spC) : '—');
       const name = s.name || 'Unnamed Schedule';
       const deviceCount = (s.device_ids || []).length;
       const deviceNamesStr = (s.device_ids || [])
@@ -645,12 +647,17 @@ class AirzoneSchedulesCard extends HTMLElement {
     const edSeason = existingTags.season || '';
     const edAway = !!existingTags.away;
     const edEnabled = isDuplicate ? true : (schedule ? schedule.prog_enabled !== false : true);
+    const spCoolC = existingTags.setpoint_cool != null ? existingTags.setpoint_cool : null;
+    const tempCool = spCoolC != null ? this._toDisplay(spCoolC) : null;
 
     let selectedMode = mode;
     let selectedDays = [...days];
     let tempVal = temp;
     let tempCelsius = spC; // raw Celsius value for the API; avoids lossy display round-trip
     let tempTouched = false; // true once user changes temp via +/- buttons
+    let tempValCool = tempCool;
+    let tempCoolCelsius = spCoolC;
+    let tempCoolTouched = false;
 
     const overlay = document.createElement('dialog');
     overlay.className = 'az-editor-overlay';
@@ -692,12 +699,26 @@ class AirzoneSchedulesCard extends HTMLElement {
               ${Object.entries(MODES).map(([v, m]) => '<button class="az-mode-btn ' + (parseInt(v) === selectedMode ? 'active' : '') + '" data-mode="' + v + '">' + m.icon + ' ' + m.label + '</button>').join('')}
             </div>
           </div>
-          <div class="az-field">
+          <div class="az-field" id="ed-temp-single" style="display:${selectedMode === 1 ? 'none' : ''}">
             <label>Temperature</label>
             <div class="az-temp-row">
               <button class="az-temp-btn" id="ed-temp-down" title="Decrease Temperature"><ha-icon icon="mdi:minus"></ha-icon></button>
               <div class="az-temp-val"><span id="ed-temp-display">${tempVal != null ? tempVal : '—'}</span><span class="az-temp-unit">${this._unitLabel()}</span></div>
               <button class="az-temp-btn" id="ed-temp-up" title="Increase Temperature"><ha-icon icon="mdi:plus"></ha-icon></button>
+            </div>
+          </div>
+          <div class="az-field" id="ed-temp-dual" style="display:${selectedMode === 1 ? '' : 'none'}">
+            <label>Heat Setpoint (Low)</label>
+            <div class="az-temp-row">
+              <button class="az-temp-btn" id="ed-heat-down" title="Decrease Heat Setpoint"><ha-icon icon="mdi:minus"></ha-icon></button>
+              <div class="az-temp-val"><span id="ed-heat-display" style="color:#e74c3c">${tempVal != null ? tempVal : '—'}</span><span class="az-temp-unit">${this._unitLabel()}</span></div>
+              <button class="az-temp-btn" id="ed-heat-up" title="Increase Heat Setpoint"><ha-icon icon="mdi:plus"></ha-icon></button>
+            </div>
+            <label style="margin-top:20px;">Cool Setpoint (High)</label>
+            <div class="az-temp-row">
+              <button class="az-temp-btn" id="ed-cool-down" title="Decrease Cool Setpoint"><ha-icon icon="mdi:minus"></ha-icon></button>
+              <div class="az-temp-val"><span id="ed-cool-display" style="color:#3498db">${tempValCool != null ? tempValCool : '—'}</span><span class="az-temp-unit">${this._unitLabel()}</span></div>
+              <button class="az-temp-btn" id="ed-cool-up" title="Increase Cool Setpoint"><ha-icon icon="mdi:plus"></ha-icon></button>
             </div>
           </div>
           <div class="az-field">
@@ -760,6 +781,22 @@ class AirzoneSchedulesCard extends HTMLElement {
         overlay.querySelectorAll('.az-mode-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         selectedMode = parseInt(btn.dataset.mode);
+        const singleEl = overlay.querySelector('#ed-temp-single');
+        const dualEl = overlay.querySelector('#ed-temp-dual');
+        singleEl.style.display = selectedMode === 1 ? 'none' : '';
+        dualEl.style.display = selectedMode === 1 ? '' : 'none';
+        // Switching to auto: clamp heat/low into the API's valid auto range
+        if (selectedMode === 1 && tempVal != null) {
+          tempVal = Math.min(maxAutoT, Math.max(minAutoT, tempVal));
+          const hd = overlay.querySelector('#ed-heat-display');
+          if (hd) hd.textContent = tempVal;
+        }
+        // Default cool setpoint when switching to auto if not set
+        if (selectedMode === 1 && tempValCool == null && tempVal != null) {
+          const defaultCoolOffset = this._useFah ? 4 : 2;
+          tempValCool = Math.min(maxT, tempVal + defaultCoolOffset);
+          overlay.querySelector('#ed-cool-display').textContent = tempValCool;
+        }
       });
     });
     // Temp (step: 0.5°C or 1°F; limits: 15-30°C / 59-86°F)
@@ -767,8 +804,22 @@ class AirzoneSchedulesCard extends HTMLElement {
     const step = this._useFah ? 1 : 0.5;
     const minT = this._toDisplay(15);
     const maxT = this._toDisplay(30);
-    overlay.querySelector('#ed-temp-down').addEventListener('click', () => { if (tempVal == null) tempVal = this._useFah ? 70 : 21; tempVal = Math.max(minT, tempVal - step); tempDisplay.textContent = tempVal; tempTouched = true; });
-    overlay.querySelector('#ed-temp-up').addEventListener('click', () => { if (tempVal == null) tempVal = this._useFah ? 70 : 21; tempVal = Math.min(maxT, tempVal + step); tempDisplay.textContent = tempVal; tempTouched = true; });
+    // Auto (heat_cool) schedules: the Airzone API limits the single schedule
+    // setpoint (which we use as the heat/low value) to 19.5–28.5°C (67–83°F).
+    const minAutoT = this._toDisplay(19.5);
+    const maxAutoT = this._toDisplay(28.5);
+    const defaultTemp = this._useFah ? 70 : 21;
+    overlay.querySelector('#ed-temp-down').addEventListener('click', () => { if (tempVal == null) tempVal = defaultTemp; tempVal = Math.max(minT, tempVal - step); tempDisplay.textContent = tempVal; tempTouched = true; });
+    overlay.querySelector('#ed-temp-up').addEventListener('click', () => { if (tempVal == null) tempVal = defaultTemp; tempVal = Math.min(maxT, tempVal + step); tempDisplay.textContent = tempVal; tempTouched = true; });
+    // Dual temp: heat setpoint
+    const heatDisplay = overlay.querySelector('#ed-heat-display');
+    overlay.querySelector('#ed-heat-down').addEventListener('click', () => { if (tempVal == null) tempVal = defaultTemp; tempVal = Math.max(minAutoT, tempVal - step); heatDisplay.textContent = tempVal; tempTouched = true; });
+    overlay.querySelector('#ed-heat-up').addEventListener('click', () => { if (tempVal == null) tempVal = defaultTemp; tempVal = Math.min(maxAutoT, tempVal + step); heatDisplay.textContent = tempVal; tempTouched = true; });
+    // Dual temp: cool setpoint
+    const coolDisplay = overlay.querySelector('#ed-cool-display');
+    const defaultCool = this._useFah ? 74 : 23;
+    overlay.querySelector('#ed-cool-down').addEventListener('click', () => { if (tempValCool == null) tempValCool = defaultCool; tempValCool = Math.max(minT, tempValCool - step); coolDisplay.textContent = tempValCool; tempCoolTouched = true; });
+    overlay.querySelector('#ed-cool-up').addEventListener('click', () => { if (tempValCool == null) tempValCool = defaultCool; tempValCool = Math.min(maxT, tempValCool + step); coolDisplay.textContent = tempValCool; tempCoolTouched = true; });
     // Close
     const closeOverlay = () => { overlay.close(); overlay.remove(); };
     overlay.querySelectorAll('.az-close').forEach(btn => btn.addEventListener('click', closeOverlay));
@@ -784,6 +835,23 @@ class AirzoneSchedulesCard extends HTMLElement {
       const edProgEnabled = overlay.querySelector('#ed-enabled').checked;
 
       const spCelsius = tempTouched ? (tempVal != null ? this._toCelsius(tempVal) : null) : tempCelsius;
+      const spCoolCelsius = selectedMode === 1
+        ? (tempCoolTouched ? (tempValCool != null ? this._toCelsius(tempValCool) : null) : tempCoolCelsius)
+        : null;
+
+      // Auto (heat_cool): the Airzone API rejects schedule setpoints outside
+      // 19.5–28.5°C with an opaque 400 (the API error body is discarded by the
+      // client lib), so validate here and give an actionable message instead.
+      if (selectedMode === 1) {
+        if (spCelsius == null || spCelsius < 19.5 || spCelsius > 28.5) {
+          this._toast('Auto heat setpoint must be ' + this._toDisplay(19.5) + '–' + this._toDisplay(28.5) + this._unitLabel() + ' (Airzone limit)', true);
+          return;
+        }
+        if (spCoolCelsius != null && spCoolCelsius < spCelsius) {
+          this._toast('Cool setpoint must be ≥ heat setpoint', true);
+          return;
+        }
+      }
 
       const scObj = {
           mode: selectedMode,
@@ -826,25 +894,21 @@ class AirzoneSchedulesCard extends HTMLElement {
           this._toast('Schedule updated!');
         }
 
-        // Save tags
-        if (tagScheduleId && (seasonVal || awayVal)) {
+        // Save tags (including setpoint_cool for auto mode)
+        if (tagScheduleId) {
           try {
-            const tagData = { schedule_id: tagScheduleId, season: seasonVal, away: awayVal };
+            const tagData = { schedule_id: tagScheduleId, season: seasonVal || null, away: awayVal, setpoint_cool: spCoolCelsius };
             if (this.config.config_entry) tagData.config_entry = this.config.config_entry;
             await this._hass.callService('airzone_cloud', 'set_schedule_tags', tagData);
           } catch (tagErr) { console.warn('Failed to save tags', tagErr); }
-        } else if (tagScheduleId && !seasonVal && !awayVal) {
-          try {
-            const tagData = { schedule_id: tagScheduleId, season: null, away: false };
-            if (this.config.config_entry) tagData.config_entry = this.config.config_entry;
-            await this._hass.callService('airzone_cloud', 'set_schedule_tags', tagData);
-          } catch (tagErr) { console.warn('Failed to clear tags', tagErr); }
         }
 
         closeOverlay();
         this._loadData();
       } catch (err) {
-        this._toast('Error: ' + (err.message || 'Unknown'), true);
+        let msg = err.message || 'Unknown';
+        if (selectedMode === 1) msg += ' — auto heat setpoint must be ' + this._toDisplay(19.5) + '–' + this._toDisplay(28.5) + this._unitLabel();
+        this._toast('Error: ' + msg, true);
       }
     });
   }
@@ -889,7 +953,9 @@ class AirzoneSchedulesCard extends HTMLElement {
       }
       if (!best) continue;
       const sc = best.start_conf || {};
-      actions.set(dev.entity_id, { mode: SCHEDULE_MODE_TO_HVAC[sc.mode], setpoint: this._getSetpointC(best) });
+      const bestTags = this._tags[best._id] || {};
+      const spCool = (sc.mode === 1 && bestTags.setpoint_cool != null) ? bestTags.setpoint_cool : null;
+      actions.set(dev.entity_id, { mode: SCHEDULE_MODE_TO_HVAC[sc.mode], setpoint: this._getSetpointC(best), setpoint_cool: spCool });
     }
     if (!actions.size) return;
 
@@ -899,7 +965,11 @@ class AirzoneSchedulesCard extends HTMLElement {
       if (a.mode) {
         promises.push(this._hass.callService('climate', 'set_hvac_mode', { entity_id: eid, hvac_mode: a.mode }));
       }
-      if (a.setpoint != null) {
+      if (a.mode === 'heat_cool' && a.setpoint != null && a.setpoint_cool != null) {
+        const tempLow = haFah ? cToF(a.setpoint) : a.setpoint;
+        const tempHigh = haFah ? cToF(a.setpoint_cool) : a.setpoint_cool;
+        promises.push(this._hass.callService('climate', 'set_temperature', { entity_id: eid, target_temp_low: tempLow, target_temp_high: tempHigh }));
+      } else if (a.setpoint != null) {
         const temp = haFah ? cToF(a.setpoint) : a.setpoint;
         promises.push(this._hass.callService('climate', 'set_temperature', { entity_id: eid, temperature: temp }));
       }

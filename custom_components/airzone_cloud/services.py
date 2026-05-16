@@ -84,12 +84,15 @@ GET_SCHEDULE_TAGS_SCHEMA = vol.Schema(
     }
 )
 
+ATTR_SETPOINT_HEAT = "setpoint_heat"
+
 SET_SCHEDULE_TAGS_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_CONFIG_ENTRY): cv.string,
         vol.Required(ATTR_SCHEDULE_ID): cv.string,
         vol.Optional(ATTR_SEASON): vol.Any("winter", "summer", None),
         vol.Optional(ATTR_AWAY): cv.boolean,
+        vol.Optional(ATTR_SETPOINT_HEAT): vol.Any(vol.Coerce(float), None),
     }
 )
 
@@ -336,6 +339,9 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         # Determine if HA uses Fahrenheit
         ha_fahrenheit = hass.config.units.temperature_unit == "°F"
 
+        # Get tag store for cool setpoint lookup (auto mode dual setpoints)
+        tag_store = hass.data.get(DOMAIN, {}).get("tag_store")
+
         # For each device, find the most recently fired enabled schedule
         actions: dict[str, dict] = {}
         for device_id, entity_id in device_map.items():
@@ -352,29 +358,39 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             if not best:
                 continue
             sc = best.get("start_conf") or {}
-            sp_celsius = _get_setpoint_celsius(best)
+            # Native schedule setpoint: the single value for non-auto modes; for
+            # auto (heat_cool) it carries the COOL/high value. The HEAT/low value
+            # for auto lives in the local tag (the mode-1 schedule API limits the
+            # native setpoint to the auto range 19.5-28.5C, too high for heating).
+            sp_schedule_celsius = _get_setpoint_celsius(best)
+            sp_heat_celsius = None
+            if tag_store and sc.get("mode") == 1:
+                tags = tag_store.get_tags(best.get("_id", ""))
+                sp_heat_celsius = tags.get("setpoint_heat")
             actions[entity_id] = {
                 "mode": SCHEDULE_MODE_TO_HVAC.get(sc.get("mode")),
-                "setpoint_celsius": sp_celsius,
+                "setpoint_celsius": sp_schedule_celsius,
+                "setpoint_heat_celsius": sp_heat_celsius,
                 "schedule_name": best.get("name"),
             }
 
         if not actions:
             return
 
+        def _to_ha_temp(celsius):
+            return round(celsius * 9 / 5 + 32) if ha_fahrenheit else celsius
+
         for entity_id, action in actions.items():
             sp_celsius = action["setpoint_celsius"]
-            # Convert to HA's unit system for the set_temperature call
-            temp = (round(sp_celsius * 9 / 5 + 32) if ha_fahrenheit else sp_celsius) if sp_celsius is not None else None
+            sp_heat_celsius = action["setpoint_heat_celsius"]
 
             _LOGGER.info(
-                "apply_active_schedules: %s → schedule '%s', mode=%s, setpoint=%s°C (%s %s)",
+                "apply_active_schedules: %s → schedule '%s', mode=%s, setpoint(cool/single)=%s°C, setpoint_heat=%s°C",
                 entity_id,
                 action["schedule_name"],
                 action["mode"],
                 sp_celsius,
-                temp,
-                "°F" if ha_fahrenheit else "°C",
+                sp_heat_celsius,
             )
 
             if action["mode"]:
@@ -387,7 +403,24 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                     )
                 except Exception:
                     _LOGGER.exception("Failed to set HVAC mode for %s", entity_id)
-            if temp is not None:
+            if action["mode"] == "heat_cool" and sp_celsius is not None and sp_heat_celsius is not None:
+                try:
+                    await hass.services.async_call(
+                        "climate",
+                        "set_temperature",
+                        {
+                            "entity_id": entity_id,
+                            # heat/low from the local tag; cool/high from the
+                            # native schedule setpoint
+                            "target_temp_low": _to_ha_temp(sp_heat_celsius),
+                            "target_temp_high": _to_ha_temp(sp_celsius),
+                        },
+                        blocking=True,
+                    )
+                except Exception:
+                    _LOGGER.exception("Failed to set dual temperature for %s", entity_id)
+            elif sp_celsius is not None:
+                temp = _to_ha_temp(sp_celsius)
                 try:
                     await hass.services.async_call(
                         "climate",
@@ -470,7 +503,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         current = tag_store.get_tags(schedule_id)
         season = call.data.get(ATTR_SEASON, current["season"])
         away = call.data.get(ATTR_AWAY, current["away"])
-        await tag_store.set_tags(schedule_id, season, away)
+        setpoint_heat = call.data.get(ATTR_SETPOINT_HEAT, current.get("setpoint_heat"))
+        await tag_store.set_tags(schedule_id, season, away, setpoint_heat)
 
     hass.services.async_register(
         DOMAIN,
